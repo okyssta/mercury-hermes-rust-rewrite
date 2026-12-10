@@ -112,6 +112,8 @@ pub(super) enum Route {
         binding: String,
         tls_ca: Option<PathBuf>,
         tls_pin: Option<Vec<u8>>,
+        /// Access-proxy headers saved with the gateway, sent on every request.
+        headers: Vec<(String, String)>,
     },
 }
 
@@ -138,6 +140,12 @@ fn valid_stock_profile(name: &str) -> bool {
 
 impl Route {
     pub fn remote(root: &Path, origin: &str, ca: &str) -> Result<Self, String> {
+        Self::remote_headers(root, origin, ca, &[])
+    }
+    /// A remote route that also carries the saved access-proxy headers. They are
+    /// part of the route's identity, so two header sets never share a socket or a
+    /// cached view.
+    pub fn remote_headers(root: &Path, origin: &str, ca: &str, headers: &[(String, String)]) -> Result<Self, String> {
         let origin = origin.trim().trim_end_matches('/').to_owned();
         if origin.is_empty() { return Err("Select a gateway URL before opening a chat.".into()); }
         let token = connections::saved_token(root, &origin)?;
@@ -149,7 +157,7 @@ impl Route {
         let tls_ca = tls_ca(ca);
         let tls_pin = tls_ca.is_none().then(|| crate::tls_trust::pin(root, &origin)).flatten();
         let stock_base = stock.then(|| origin.clone());
-        Ok(Self::Remote { origin, stock_base, profile: None, token, binding, tls_ca, tls_pin })
+        Ok(Self::Remote { origin, stock_base, profile: None, token, binding, tls_ca, tls_pin, headers: headers.to_vec() })
     }
     pub fn auth_origin(&self) -> Option<&str> {
         match self {
@@ -198,10 +206,12 @@ impl Route {
                     binding: token_binding(&tunnel.token),
                     tls_ca: tls_ca(&state.config.tls_ca),
                     tls_pin: pin,
+                    headers: Vec::new(),
                 })
             }
             connections::Mode::Remote | connections::Mode::Cloud => {
-                Self::remote(root, &state.config.url, &state.config.tls_ca)?
+                let headers = state.config.registry.active().map(|gateway| gateway.headers_plain()).unwrap_or_default();
+                Self::remote_headers(root, &state.config.url, &state.config.tls_ca, &headers)?
                     .for_stock_profile(state.stock_profile())
             }
         }
@@ -215,13 +225,17 @@ fn token_binding(token: &str) -> String {
 
 impl Route {
     pub fn view_key(&self) -> Option<String> {
+        let suffix = match self {
+            Self::Remote { headers, .. } if !headers.is_empty() => format!(":h{}", headers_digest(headers)),
+            _ => String::new(),
+        };
         match self {
         Self::Remote { origin, binding, profile: Some(profile), .. } =>
-            Some(format!("{}:{}:{}:{}", origin.len(), origin, binding, profile)),
+            Some(format!("{}:{}:{}:{}{}", origin.len(), origin, binding, profile, suffix)),
         // A route without a named profile keeps the key it has always had: `gateway-views`
         // directories and their saved `last-general-session` must survive the update.
         Self::Remote { origin, binding, profile: None, .. } =>
-            Some(format!("{}:{}:{}", origin.len(), origin, binding)),
+            Some(format!("{}:{}:{}{}", origin.len(), origin, binding, suffix)),
         Self::Local => None,
     }
     }
@@ -246,6 +260,21 @@ pub(super) struct Connection {
     stop: CancellationToken,
 }
 
+/// A short, stable digest of a route's access-proxy headers, so two header sets
+/// for one origin keep separate caches without writing a secret into a path.
+fn headers_digest(headers: &[(String, String)]) -> String {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let mut joined = String::new();
+    for (name, value) in headers {
+        joined.push_str(name.trim().to_ascii_lowercase().as_str());
+        joined.push('\n');
+        joined.push_str(value);
+        joined.push('\n');
+    }
+    let digest = ring::digest::digest(&ring::digest::SHA256, joined.as_bytes());
+    URL_SAFE_NO_PAD.encode(&digest.as_ref()[..8])
+}
+
 struct StockSession {
     runtime: String,
     attached: bool,
@@ -253,15 +282,15 @@ struct StockSession {
 
 impl Connection {
     pub fn new(root: PathBuf, route: Route, provider: Config) -> Arc<Self> {
-        let (tls_ca, tls_pin) = match &route {
-            Route::Local => (None, None),
-            Route::Remote { tls_ca, tls_pin, .. } => (tls_ca.clone(), tls_pin.clone()),
+        let (tls_ca, tls_pin, headers) = match &route {
+            Route::Local => (None, None, Vec::new()),
+            Route::Remote { tls_ca, tls_pin, headers, .. } => (tls_ca.clone(), tls_pin.clone(), headers.clone()),
         };
         Arc::new(Self {
             root,
             route,
             provider: Mutex::new(provider),
-            client: GatewayClient::new(ClientOptions { tls_ca, tls_pin, ..Default::default() }),
+            client: GatewayClient::new(ClientOptions { tls_ca, tls_pin, headers, ..Default::default() }),
             connecting: Default::default(),
             configuration: Default::default(),
             owner_instance: Mutex::new(None),

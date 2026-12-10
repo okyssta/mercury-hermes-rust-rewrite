@@ -1572,7 +1572,8 @@ mod transcript_resend_tests {
             let stock = |origin: &str, dashboard: &str, binding: &str| remote::Route::Remote { profile: None,
                 origin: origin.into(), stock_base: Some(dashboard.into()), token: String::new(),
                 binding: binding.into(), tls_ca: None, tls_pin: None,
-            };
+            headers: Vec::new(),
+};
             let default = stock(base, base, "first");
             let worker = stock(&format!("{base}/p/worker"), base, "first");
             let unrelated = stock(other, other, "first");
@@ -1668,7 +1669,8 @@ mod transcript_resend_tests {
                     profile: None,
                     origin, stock_base: None, token: "native-fixture".into(),
                     binding: "native".into(), tls_ca: None, tls_pin: None,
-                }, Config::default());
+                headers: Vec::new(),
+}, Config::default());
                 native.connect().await.unwrap();
                 app.chat.connection = Some(native.clone());
                 app.search = "unmatched".into();

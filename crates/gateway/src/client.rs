@@ -25,7 +25,7 @@ use tokio::{
 };
 use tokio_tungstenite::{
     Connector, connect_async_tls_with_config,
-    tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
+    tungstenite::{Message, client::IntoClientRequest, http::{HeaderValue, header::HeaderName}},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -408,6 +408,11 @@ pub struct ClientOptions {
     pub tls_ca: Option<PathBuf>,
     /// Exact leaf certificate (DER) accepted by the user on first use.
     pub tls_pin: Option<Vec<u8>>,
+    /// Extra HTTP headers for a gateway behind an access proxy. Sent on the
+    /// ticket request and on the WebSocket handshake. The desktop validates
+    /// names before saving; a name the transport rejects is skipped here rather
+    /// than failing the connection.
+    pub headers: Vec<(String, String)>,
 }
 impl Default for ClientOptions {
     fn default() -> Self {
@@ -420,7 +425,21 @@ impl Default for ClientOptions {
             heartbeat_deadline: DEFAULT_HEARTBEAT_DEADLINE,
             tls_ca: None,
             tls_pin: None,
+            headers: Vec::new(),
         }
+    }
+}
+/// Add the saved access-proxy headers to a WebSocket handshake. A header name or
+/// value the transport cannot represent is skipped; the desktop refuses to save
+/// those, so this only guards against a hand-edited settings file.
+fn apply_headers(
+    request: &mut tokio_tungstenite::tungstenite::http::Request<()>,
+    headers: &[(String, String)],
+) {
+    for (name, value) in headers {
+        let Ok(name) = HeaderName::from_bytes(name.trim().as_bytes()) else { continue };
+        let Ok(value) = HeaderValue::from_str(value) else { continue };
+        request.headers_mut().insert(name, value);
     }
 }
 
@@ -606,12 +625,18 @@ impl GatewayClient {
         let http = if remote { builder } else { builder.no_proxy() }
             .build()
             .map_err(|_| ClientError::Transport("could not create native ticket client"))?;
-        let response = http
+        let mut ticket_request = http
             .post(
                 base.join(&format!("{prefix}/api/auth/ws-ticket"))
                     .map_err(|_| ClientError::Transport("invalid ticket endpoint"))?,
             )
-            .bearer_auth(token)
+            .bearer_auth(token);
+        for (name, value) in &self.inner.options.headers {
+            if let (Ok(name), Ok(value)) = (reqwest::header::HeaderName::from_bytes(name.trim().as_bytes()), reqwest::header::HeaderValue::from_str(value)) {
+                ticket_request = ticket_request.header(name, value);
+            }
+        }
+        let response = ticket_request
             .send()
             .await
             .map_err(|_| ClientError::Transport("native gateway ticket request failed"))?;
@@ -661,6 +686,7 @@ impl GatewayClient {
             ))
             .map_err(|_| ClientError::Transport("invalid native ticket"))?,
         );
+        apply_headers(&mut request, &self.inner.options.headers);
         self.open(request, allow_reuse, self.connector()?).await
     }
     async fn open(
@@ -1172,5 +1198,26 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn access_proxy_headers_reach_the_handshake_and_bad_ones_are_skipped() {
+        let mut request = "wss://gateway.example/api/ws"
+            .into_client_request()
+            .unwrap();
+        apply_headers(
+            &mut request,
+            &[
+                ("cf-access-client-id".into(), "secret-id".into()),
+                ("x-bad name".into(), "dropped".into()),
+                ("cf-access-client-secret".into(), "line\rbreak".into()),
+            ],
+        );
+        assert_eq!(
+            request.headers()["cf-access-client-id"],
+            HeaderValue::from_static("secret-id")
+        );
+        assert!(request.headers().get("x-bad name").is_none());
+        assert!(request.headers().get("cf-access-client-secret").is_none());
     }
 }

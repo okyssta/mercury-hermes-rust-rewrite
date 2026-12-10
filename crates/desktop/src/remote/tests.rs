@@ -349,7 +349,8 @@ async fn each_stock_dialect_gets_the_payload_its_contract_declares() {
         profile: None,
         origin: origin.clone(), stock_base: Some(origin), token: "fixture".into(),
         binding: "fixture".into(), tls_ca: None, tls_pin: None,
-    }, Config::default());
+    headers: Vec::new(),
+}, Config::default());
     let list = || json!({"scope":"stored","query":"","archive":"active","limit":1000});
     // The canonical gateway (`hermes-gateway-v1`) refuses `archive`, caps `limit` at 200 and
     // treats an empty `query` as invalid; archived rows come back with the page.
@@ -408,7 +409,8 @@ async fn every_profile_bound_call_names_its_profile() {
     let conn = Connection::new(root.path().to_owned(), Route::Remote {
         profile: Some("worker".into()), origin: origin.clone(), stock_base: Some(origin),
         token: "fixture".into(), binding: "fixture".into(), tls_ca: None, tls_pin: None,
-    }, Config::default());
+    headers: Vec::new(),
+}, Config::default());
     for method in ["session.list", "session.create", "session.resume", "prompt.submit",
         "approval.respond", "session.interrupt", "session.title", "file.attach", "session.history"] {
         let mut params = json!({"session_id":"s"});
@@ -427,7 +429,8 @@ fn a_profile_less_route_keeps_the_view_key_it_wrote_before_profiles_existed() {
     let route = |profile: Option<&str>| Route::Remote {
         origin: "https://host".into(), stock_base: None, profile: profile.map(str::to_owned),
         token: "t".into(), binding: "b".into(), tls_ca: None, tls_pin: None,
-    };
+    headers: Vec::new(),
+};
     assert_eq!(route(None).view_key().unwrap(), format!("{}:{}:{}", 12, "https://host", "b"),
         "an existing gateway-views directory keeps its name");
     assert_eq!(route(Some("worker")).view_key().unwrap(), format!("{}:{}:{}:worker", 12, "https://host", "b"));
@@ -442,7 +445,8 @@ async fn the_polling_dialect_keeps_the_sidebars_wide_history_window() {
     let conn = Connection::new(root.path().to_owned(), Route::Remote {
         profile: None, origin: origin.clone(), stock_base: Some(origin),
         token: "fixture".into(), binding: "fixture".into(), tls_ca: None, tls_pin: None,
-    }, Config::default());
+    headers: Vec::new(),
+}, Config::default());
 
     let mut polling = json!({"scope":"stored","limit":1000,"query":""});
     conn.prepare_stock_request_for("session.list", &mut polling, true).await.unwrap();
@@ -459,7 +463,8 @@ async fn building_the_other_shape_does_not_commit_the_connection_to_it() {
     let conn = Connection::new(root.path().to_owned(), Route::Remote {
         profile: None, origin: origin.clone(), stock_base: Some(origin),
         token: "fixture".into(), binding: "fixture".into(), tls_ca: None, tls_pin: None,
-    }, Config::default());
+    headers: Vec::new(),
+}, Config::default());
 
     let mut probe = json!({"scope":"stored","limit":10,"query":"x"});
     conn.prepare_stock_request_for("session.list", &mut probe, true).await.unwrap();
@@ -570,7 +575,8 @@ async fn a_remote_that_refuses_the_mercury_shape_replays_as_stock_and_keeps_it()
     let conn = Connection::new(root.path().to_owned(), Route::Remote {
         profile: None,
         origin: base, stock_base: None, token: "pasted-token".into(), binding: "pasted".into(), tls_ca: None, tls_pin: None,
-    }, Config::default());
+    headers: Vec::new(),
+}, Config::default());
     assert!(!conn.is_stock());
     let list = conn.request("session.list", json!({"scope":"stored","query":"","archive":"active","limit":10})).await.unwrap();
     assert_eq!(list["sessions"][0]["id"], "saved");
@@ -634,7 +640,8 @@ async fn a_refusal_that_is_not_about_the_contract_is_never_replayed() {
     let conn = Connection::new(root.path().to_owned(), Route::Remote {
         profile: None, origin: base, stock_base: None, token: "pasted-token".into(),
         binding: "pasted".into(), tls_ca: None, tls_pin: None,
-    }, Config::default());
+    headers: Vec::new(),
+}, Config::default());
     let reply = conn.request("session.list", json!({"scope":"stored","limit":10})).await;
     assert!(reply.is_err(), "a refusal about permissions is the answer");
     assert!(reply.unwrap_err().contains("permission_denied"), "and it names the reason");
@@ -697,7 +704,8 @@ async fn a_refused_replay_latches_nothing_and_the_fallback_keeps_the_page() {
         let conn = Connection::new(root.path().to_owned(), Route::Remote {
             profile: None, origin: base, stock_base: None, token: "pasted-token".into(),
             binding: "pasted".into(), tls_ca: None, tls_pin: None,
-        }, Config::default());
+        headers: Vec::new(),
+}, Config::default());
         // A route already known to be stock: its first listing is the canonical shape, which is
         // what the older gateway refuses before the polling shape is tried.
         conn.stock.store(true, Ordering::SeqCst);
@@ -759,7 +767,8 @@ async fn an_activation_the_backend_cannot_serve_falls_through_or_surfaces() {
         let conn = Connection::new(root.path().to_owned(), Route::Remote {
             profile: None, origin: base, stock_base: None, token: "pasted-token".into(),
             binding: "pasted".into(), tls_ca: None, tls_pin: None,
-        }, Config::default());
+        headers: Vec::new(),
+}, Config::default());
         // A polling connection with a live runtime: resume() takes the activation path.
         conn.stock.store(true, Ordering::SeqCst);
         conn.legacy.store(true, Ordering::SeqCst);
@@ -853,8 +862,8 @@ async fn two_gateway_connections_remain_independent() {
     let first = fixture("first").await;
     let second = fixture("second").await;
     let root = tempfile::tempdir().unwrap();
-    let a = Connection::new(root.path().to_owned(), Route::Remote { profile: None, origin:first, stock_base: None, token:"first".into(), binding:"a".into(), tls_ca: None, tls_pin: None }, Config::default());
-    let b = Connection::new(root.path().to_owned(), Route::Remote { profile: None, origin:second, stock_base: None, token:"second".into(), binding:"b".into(), tls_ca: None, tls_pin: None }, Config::default());
+    let a = Connection::new(root.path().to_owned(), Route::Remote { profile: None, origin:first, stock_base: None, token:"first".into(), binding:"a".into(), tls_ca: None, tls_pin: None, headers: Vec::new() }, Config::default());
+    let b = Connection::new(root.path().to_owned(), Route::Remote { profile: None, origin:second, stock_base: None, token:"second".into(), binding:"b".into(), tls_ca: None, tls_pin: None, headers: Vec::new() }, Config::default());
     let (a_result, b_result) = tokio::join!(a.request("session.list", json!({})), b.request("session.list", json!({})));
     assert_eq!(a_result.unwrap()["gateway"], "first");
     assert_eq!(b_result.unwrap()["gateway"], "second");
@@ -912,7 +921,8 @@ async fn remote_settings_retry_fences_and_return_other_errors_without_retrying()
     let connection = Connection::new(root.path().into(), Route::Remote {
         profile: None,
         origin, stock_base: None, token: "fixture".into(), binding: "test".into(), tls_ca: None, tls_pin: None,
-    }, Config::default());
+    headers: Vec::new(),
+}, Config::default());
     connection.connect().await.unwrap();
 
     let edits = json!({"max_output_tokens":72}).as_object().unwrap().clone();
@@ -938,7 +948,7 @@ async fn remote_settings_retry_fences_and_return_other_errors_without_retrying()
 #[test]
 fn remote_cache_isolated_by_gateway_and_sign_in() {
     let root = tempfile::tempdir().unwrap();
-    let route = |origin: &str, binding: &str| Route::Remote { profile: None, origin: origin.into(), stock_base: None, token: String::new(), binding: binding.into(), tls_ca: None, tls_pin: None };
+    let route = |origin: &str, binding: &str| Route::Remote { profile: None, origin: origin.into(), stock_base: None, token: String::new(), binding: binding.into(), tls_ca: None, tls_pin: None, headers: Vec::new() };
     let a = route("https://a.example", "member-one");
     let b = route("https://b.example", "member-one");
     let c = route("https://a.example", "member-two");
@@ -1128,10 +1138,24 @@ async fn only_a_canonical_stock_listing_follows_a_cursor() {
     let conn = Connection::new(root.path().to_owned(), Route::Remote {
         profile: None,
         origin: base, stock_base: None, token: "pasted-token".into(), binding: "pasted".into(), tls_ca: None, tls_pin: None,
-    }, Config::default());
+    headers: Vec::new(),
+}, Config::default());
     let listed = conn.request("session.list", json!({"scope":"stored","limit":1000})).await.unwrap();
     assert!(!conn.is_stock());
     assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
     conn.close();
     server.abort();
+}
+
+#[test]
+fn access_proxy_headers_keep_separate_view_keys_and_caches() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join(".sealed-in-tests"), "").unwrap();
+    connections::save_test_token(root.path(), "https://host", "fixture-token").unwrap();
+    let plain = Route::remote(root.path(), "https://host", "").unwrap();
+    let with = Route::remote_headers(root.path(), "https://host", "", &[("cf-access-client-id".into(), "a".into())]).unwrap();
+    assert_ne!(plain.view_key(), with.view_key(), "two header sets never share a cached view");
+    assert!(with.view_key().unwrap().contains(":h"), "the header set is part of the key");
+    let other = Route::remote_headers(root.path(), "https://host", "", &[("cf-access-client-id".into(), "b".into())]).unwrap();
+    assert_ne!(with.view_key(), other.view_key());
 }

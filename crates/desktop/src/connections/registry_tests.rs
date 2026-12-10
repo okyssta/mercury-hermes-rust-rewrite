@@ -411,3 +411,53 @@ mod gateway_helper_tests {
         assert!(move_token(root, "https://a.example", "https://b.example").is_err(), "a directory where the token belongs is reported");
     }
 }
+
+#[cfg(test)]
+mod header_tests {
+    use super::super::*;
+    fn version_one_file(root: &Path) {
+        std::fs::write(root.join("connection.json"), br#"{"mode":"remote","url":"https://work.example","saved":[{"name":"Work","mode":"remote","url":"https://work.example"}]}"#).unwrap();
+    }
+
+    #[test]
+    fn saved_headers_are_kept_and_a_blank_value_keeps_the_saved_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        version_one_file(root);
+        std::fs::write(root.join(".sealed-in-tests"), "").unwrap();
+        let mut state = State::load(root);
+        state.selected_mode = Mode::Remote;
+        state.draft_url = "https://work.example".into();
+        state.draft_headers = vec![
+            ("cf-access-client-id".into(), "client-id".into()),
+            ("cf-access-client-secret".into(), "shh".into()),
+        ];
+        state.save_selected(root).unwrap();
+        let written: Config = serde_json::from_slice(&std::fs::read(root.join("connection.json")).unwrap()).unwrap();
+        let row = written.registry.active().unwrap();
+        assert_eq!(row.headers.len(), 2);
+        assert_eq!(row.headers_plain(), vec![("cf-access-client-id".to_owned(), "client-id".to_owned()), ("cf-access-client-secret".to_owned(), "shh".to_owned())]);
+        let reloaded = State::load(root);
+        assert_eq!(reloaded.draft_headers.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["cf-access-client-id", "cf-access-client-secret"]);
+        assert!(reloaded.draft_headers.iter().all(|(_, value)| value.is_empty()), "saved values are never shown back");
+    }
+
+    #[test]
+    fn a_new_header_needs_a_value_and_a_reserved_name_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        version_one_file(root);
+        let mut state = State::load(root);
+        state.selected_mode = Mode::Remote;
+        state.draft_url = "https://work.example".into();
+        state.draft_headers = vec![("cf-access-client-id".into(), String::new())];
+        let error = state.save_selected(root).unwrap_err();
+        assert!(error.contains("Enter a value"), "{error}");
+        state.draft_headers = vec![("Authorization".into(), "token".into())];
+        let error = state.save_selected(root).unwrap_err();
+        assert!(error.contains("cannot be overridden"), "{error}");
+        state.draft_headers = vec![("x bad".into(), "value".into())];
+        assert!(state.save_selected(root).is_err());
+        assert!(state.config.registry.active().unwrap().headers.is_empty(), "a refused save writes no header");
+    }
+}

@@ -22,6 +22,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Matches the longest label the gateway rows render without eliding the target.
 pub(super) const MAX_LABEL: usize = 64;
 
+/// One request header for a gateway behind an access proxy (Cloudflare Access,
+/// Authelia). The name is shown in the editor; the value is sealed at rest.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Header {
+    pub name: String,
+    /// Sealed with the profile key, so the settings file never holds it in clear.
+    pub value: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Gateway {
@@ -38,6 +48,8 @@ pub(super) struct Gateway {
     pub ssh: Ssh,
     #[serde(alias = "tlsCa")]
     pub tls_ca: String,
+    /// Headers sent to a Remote or Cloud gateway, for an access proxy in front of it.
+    pub headers: Vec<Header>,
     /// Unix seconds, for ordering a list the person never reordered.
     pub added: u64,
     /// Unix seconds of the last Use or Connect; `None` if never used.
@@ -46,6 +58,15 @@ pub(super) struct Gateway {
 
 impl Gateway {
     pub fn is_remote(&self) -> bool { matches!(self.mode, Mode::Remote | Mode::Cloud) }
+
+    /// The header values this row sends, unsealed for the connection that needs
+    /// them. A row whose secret can no longer be opened contributes nothing here
+    /// and the person is asked for it again on the next save.
+    pub fn headers_plain(&self) -> Vec<(String, String)> {
+        self.headers.iter().filter_map(|header| {
+            hermes_engine::secret::unseal(&header.value).ok().map(|value| (header.name.clone(), value))
+        }).collect()
+    }
 
     /// What the row shows under its label.
     pub fn target(&self) -> String {
@@ -126,6 +147,26 @@ fn ssh_target(ssh: &Ssh) -> String {
     if user.is_empty() { format!("{host}:{port}") } else { format!("{user}@{host}:{port}") }
 }
 
+/// A header the connection sets itself cannot be overridden by a saved one, and
+/// a name the transport cannot send is refused where the person can fix it.
+fn validate_headers(headers: &[Header]) -> Result<(), String> {
+    for (index, header) in headers.iter().enumerate() {
+        let name = header.name.trim();
+        if name.is_empty() { return Err("Name each request header.".into()); }
+        if !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') {
+            return Err(format!("“{name}” is not a header name (letters, digits and hyphens)."));
+        }
+        if matches!(name.to_ascii_lowercase().as_str(), "authorization" | "host" | "sec-websocket-protocol") {
+            return Err(format!("“{name}” is set by the connection and cannot be overridden."));
+        }
+        if headers[..index].iter().any(|other| other.name.trim().eq_ignore_ascii_case(name)) {
+            return Err(format!("“{name}” is listed twice."));
+        }
+        if header.value.trim().is_empty() { return Err(format!("Enter a value for “{name}”.")); }
+    }
+    Ok(())
+}
+
 fn validate_label(label: &str) -> Result<(), String> {
     let label = label.trim();
     if label.is_empty() { return Err("Name this connection first.".into()); }
@@ -160,6 +201,7 @@ pub(super) fn validate(gateway: &Gateway) -> Result<(), String> {
             if port == 0 || port > 65535 { return Err("The SSH port is a number between 1 and 65535.".into()); }
         }
     }
+    validate_headers(&gateway.headers)?;
     validate_label(&gateway.label)
 }
 
@@ -543,6 +585,32 @@ mod tests {
         registry.add(Gateway { label: "deploy".into(), mode: Mode::Ssh, ssh: Ssh { host: "box".into(), user: "deploy".into(), ..Default::default() }, ..Default::default() }).unwrap();
         assert_eq!(registry.gateways.len(), 2, "Deploy and deploy can be different accounts on one server");
         assert!(registry.insert(Gateway { mode: Mode::Ssh, ssh: Ssh { host: "BOX".into(), user: "Deploy".into(), ..Default::default() }, ..Default::default() }).is_err(), "the hostname is case folded");
+    }
+
+    #[test]
+    fn access_proxy_headers_are_validated_and_unsealed_for_the_connection() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join(".sealed-in-tests"), "").unwrap();
+        let sealed = hermes_engine::secret::seal(directory.path(), "proxy-secret").unwrap();
+        let mut gateway = remote("Work", "https://work.example");
+        gateway.headers = vec![Header { name: "cf-access-client-secret".into(), value: sealed }];
+        let mut registry = Registry::default();
+        registry.add(gateway).unwrap();
+        assert_eq!(registry.gateways[0].headers_plain(), vec![("cf-access-client-secret".to_owned(), "proxy-secret".to_owned())]);
+        for (name, value, why) in [
+            ("Authorization", "token", "cannot be overridden"),
+            ("x bad", "value", "not a header name"),
+            ("cf-access-client-secret", "", "Enter a value"),
+        ] {
+            let mut bad = remote("Other", "https://other.example");
+            bad.headers = vec![Header { name: name.into(), value: value.into() }];
+            let error = registry.add(bad).unwrap_err();
+            assert!(error.contains(why), "{name}: {error}");
+        }
+        let mut duplicate = remote("Third", "https://third.example");
+        duplicate.headers = vec![Header { name: "X-Proxy".into(), value: "a".into() }, Header { name: "x-proxy".into(), value: "b".into() }];
+        assert!(registry.add(duplicate).unwrap_err().contains("listed twice"));
+        assert_eq!(registry.gateways.len(), 1, "a refused row never lands");
     }
 
     #[test]

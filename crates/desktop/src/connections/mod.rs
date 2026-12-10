@@ -3,7 +3,7 @@
 //! SSH host details with ~/.ssh/config aliases, saved connections, tests and
 //! diagnostics. Tests are real: the remote test calls the gateway's
 //! `/api/status`, the SSH test runs `ssh` and asks the remote `hermes --version`.
-use super::{Hermes, Message, credential_files, gateway_oauth::{self, Status}, gateway_registry::{Gateway, Registry, MAX_LABEL}, settings, ui};
+use super::{Hermes, Message, credential_files, gateway_oauth::{self, Status}, gateway_registry::{Gateway, Header, Registry, MAX_LABEL}, settings, ui};
 use crate::appearance::text;
 use iced::{Alignment, Color, Element, Fill, Length, Task, widget::{Space, button, column, container, pick_list, row, text_input}};
 use hermes_engine::secret;
@@ -37,6 +37,7 @@ pub(super) struct Config {
 #[derive(Clone, Debug)]
 pub(super) enum Action {
     Mode(Mode), Url(String), Token(String), TlsCa(String), Host(String), User(String), Port(String), Key(String), HermesPath(String),
+    HeaderName(usize, String), HeaderValue(usize, String), HeaderAdd, HeaderRemove(usize),
     Save, TestRemote, TestSsh, ConnectSsh, SshConnected(uuid::Uuid, Result<super::ssh_tunnel::Tunnel, String>), DisconnectSsh, Tested(u64, Result<String, String>), SaveAs(String), SaveNamed,
     UseSaved(String), ConnectSaved(String), DisconnectSaved(String), ConnectedSaved(String, String, Result<(), String>), RemoveSaved(String), TestSaved(String),
     RenameStart(String), RenameInput(String), RenameCommit, RenameCancel,
@@ -99,6 +100,9 @@ pub(super) struct State {
     draft_url: String,
     draft_ssh: Ssh,
     draft_tls_ca: String,
+    /// Request headers for an access proxy: (name, typed value). An empty value
+    /// keeps the one sealed with the saved row.
+    draft_headers: Vec<(String, String)>,
     route_attempt: Option<uuid::Uuid>,
     token: String, has_token: bool, name: String, dirty: bool,
     /// The saved gateway whose label is being edited in place: (id, draft label).
@@ -260,12 +264,16 @@ impl State {
         let draft_url = config.url.clone();
         let draft_ssh = config.ssh.clone();
         let draft_tls_ca = config.tls_ca.clone();
+        let draft_headers: Vec<(String, String)> = config.registry.active()
+            .map(|gateway| gateway.headers.iter().map(|header| (header.name.clone(), String::new())).collect())
+            .unwrap_or_default();
         Self {
             config,
             selected_mode,
             draft_url,
             draft_ssh,
             draft_tls_ca,
+            draft_headers,
             has_token,
             aliases: ssh_aliases(),
             handoff_uri: std::env::args().find(|a| a.starts_with("mercury://gateway-sign-in?")).unwrap_or_default(),
@@ -282,6 +290,7 @@ impl State {
                 // more; leaving the old URL behind would make the saved row and
                 // the live selection disagree.
                 let config = Config { mode: Mode::Local, url: String::new(), ssh: Ssh::default(), tls_ca: String::new(), ..self.config.clone() };
+                self.draft_headers.clear();
                 self.result = Some(self.install_config(root, config).map(|_| "Using local gateway on this computer.".into()));
             } else {
                 self.dirty = false;
@@ -302,6 +311,7 @@ impl State {
         // Validate the edit and refuse a collision before anything is written: a
         // rejected save must not replace the token of the row it collided with.
         let (_, previous) = config.registry.follow(config.mode, &config.url, &config.ssh, &config.tls_ca)?;
+        self.save_headers(root, &mut config)?;
         if !self.token.trim().is_empty() {
             save_token(root, &config.url, self.token.trim())?;
             self.token.clear();
@@ -321,12 +331,48 @@ impl State {
         self.dirty = false;
         Ok(format!("Saved for the next restart.{note}"))
     }
+    /// The header values this form would send: a typed value wins, a blank one
+    /// keeps what the saved row sealed, and a new name needs a value.
+    fn merged_headers(&self) -> Result<Vec<(String, String)>, String> {
+        let saved = self.config.registry.active().map(|gateway| gateway.headers.clone()).unwrap_or_default();
+        let mut headers: Vec<(String, String)> = Vec::new();
+        for (name, typed) in &self.draft_headers {
+            let name = name.trim();
+            if name.is_empty() && typed.trim().is_empty() { continue; }
+            if name.is_empty() { return Err("Name each request header.".into()); }
+            let value = if typed.trim().is_empty() {
+                match saved.iter().find(|header| header.name.trim().eq_ignore_ascii_case(name)) {
+                    Some(header) => hermes_engine::secret::unseal(&header.value).map_err(|error| format!("Could not open the saved value for “{name}”: {error:#}"))?,
+                    None => return Err(format!("Enter a value for “{name}”.")),
+                }
+            } else {
+                typed.trim().to_owned()
+            };
+            if value.contains(['\r', '\n']) { return Err(format!("The value for “{name}” cannot contain a line break.")); }
+            headers.push((name.to_owned(), value));
+        }
+        Ok(headers)
+    }
+    /// Write the form's headers onto the active row, sealed. `Registry::update`
+    /// then applies the registry's own rules (names, duplicates, reserved names).
+    fn save_headers(&mut self, root: &Path, config: &mut Config) -> Result<(), String> {
+        let headers = self.merged_headers()?;
+        let Some(id) = config.registry.active().map(|gateway| gateway.id.clone()) else { return Ok(()) };
+        let mut sealed: Vec<Header> = Vec::new();
+        for (name, value) in headers {
+            let stored = hermes_engine::secret::seal(root, &value).map_err(|error| format!("Could not store “{name}”: {error:#}"))?;
+            sealed.push(Header { name, value: stored });
+        }
+        config.registry.update(&id, |gateway| gateway.headers = sealed)?;
+        Ok(())
+    }
     fn adopt(&mut self, root: &Path, id: &str) -> Result<Gateway, String> {
         let entry = self.config.registry.activate(id)?;
         self.selected_mode = entry.mode;
         self.draft_url = entry.url.clone();
         self.draft_ssh = entry.ssh.clone();
         self.draft_tls_ca = entry.tls_ca.clone();
+        self.draft_headers = entry.headers.iter().map(|header| (header.name.clone(), String::new())).collect();
         self.token.clear();
         self.has_token = token_path(root, &entry.url).is_file();
         let mut config = self.config.clone();
@@ -456,7 +502,7 @@ fn parse_handoff(uri: &str) -> Result<Handoff, String> {
 }
 
 /// GET {url}/api/status with the saved session token (fetchConnectionStatus).
-async fn test_remote(url: String, token: String, tls_ca: String) -> Result<String, String> {
+async fn test_remote(url: String, token: String, tls_ca: String, headers: Vec<(String, String)>) -> Result<String, String> {
     let base = url.trim().trim_end_matches('/').to_owned();
     if base.is_empty() { return Err("Enter a remote URL first.".into()); }
     let parsed = reqwest::Url::parse(&base).map_err(|_| "That URL is not valid.".to_owned())?;
@@ -475,6 +521,7 @@ async fn test_remote(url: String, token: String, tls_ca: String) -> Result<Strin
     let client = builder.build().map_err(|e| e.to_string())?;
     let mut request = client.get(format!("{base}/api/status"));
     if !token.trim().is_empty() { request = request.bearer_auth(token.trim()); }
+    for (name, value) in headers { request = request.header(name, value); }
     let response = request.send().await.map_err(|e| if e.is_timeout() { "The gateway did not answer within 8 seconds.".to_owned() } else { "Could not reach that gateway.".to_owned() })?;
     match response.status().as_u16() {
         401 | 403 => return Err("The gateway refused this token. Sign in again or paste a new session token.".into()),
@@ -575,7 +622,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         let Some(saved) = app.connections.config.registry.get(id).cloned() else { return Task::none() };
         match saved.mode {
             Mode::Remote => {
-                let route = match super::remote::Route::remote(&root, &saved.url, &saved.tls_ca) {
+                let route = match super::remote::Route::remote_headers(&root, &saved.url, &saved.tls_ca, &saved.headers_plain()) {
                     Ok(route) => route,
                     Err(error) => { app.connections.result = Some(Err(error)); return Task::none(); }
                 };
@@ -729,6 +776,10 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         Action::Url(v) => { if state.draft_url != v { state.token.clear(); } state.draft_url = v; state.has_token = token_path(&root, &state.draft_url).is_file(); }
         Action::Token(v) => state.token = v,
         Action::TlsCa(v) => state.draft_tls_ca = v,
+        Action::HeaderName(index, name) => if let Some(header) = state.draft_headers.get_mut(index) { header.0 = name; },
+        Action::HeaderValue(index, value) => if let Some(header) = state.draft_headers.get_mut(index) { header.1 = value; },
+        Action::HeaderAdd => state.draft_headers.push((String::new(), String::new())),
+        Action::HeaderRemove(index) => { if index < state.draft_headers.len() { state.draft_headers.remove(index); } }
         Action::Host(v) => state.draft_ssh.host = if v == "Custom (enter manually)…" { String::new() } else { v },
         Action::User(v) => state.draft_ssh.user = v,
         Action::Port(v) => state.draft_ssh.port = v.chars().filter(char::is_ascii_digit).take(5).collect(),
@@ -840,7 +891,8 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                         Ok(token) => token,
                         Err(error) => { state.testing = false; state.result = Some(Err(error)); return Task::none(); }
                     };
-                    return Task::perform(test_remote(entry.url, token, entry.tls_ca), move |r| Message::Connection(Action::Tested(rev, r)));
+                    let headers = entry.headers_plain();
+                    return Task::perform(test_remote(entry.url, token, entry.tls_ca, headers), move |r| Message::Connection(Action::Tested(rev, r)));
                 }
                 Mode::Ssh => {
                     let ssh = entry.ssh.clone();
@@ -859,10 +911,14 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             } else {
                 state.token.clone()
             };
+            let headers = match state.merged_headers() {
+                Ok(headers) => headers,
+                Err(error) => { state.result = Some(Err(error)); return Task::none(); }
+            };
             state.revision += 1; let rev = state.revision; state.testing = true; state.result = None;
             let url = state.draft_url.clone();
             let tls_ca = state.draft_tls_ca.clone();
-            return Task::perform(test_remote(url, token, tls_ca), move |r| Message::Connection(Action::Tested(rev, r)));
+            return Task::perform(test_remote(url, token, tls_ca, headers), move |r| Message::Connection(Action::Tested(rev, r)));
         }
         Action::TestSsh => {
             state.revision += 1; let rev = state.revision; state.testing = true; state.result = None;
@@ -1142,6 +1198,28 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                 settings::card_row("CA certificate", "Optional PEM file for a gateway signed by a private certificate authority.",
                     input("Path to CA certificate", &state.draft_tls_ca, Action::TlsCa).into(), dark),
             ], dark));
+            // Access-proxy headers (connection-editor.tsx): a gateway behind
+            // Cloudflare Access or similar needs them on every request.
+            let mut header_rows: Vec<Element<'_, Message>> = state.draft_headers.iter().enumerate().map(|(index, (name, value))| {
+                let hint = if value.is_empty() { "saved · paste to replace" } else { "Value" };
+                settings::card_row_owned(
+                    if name.trim().is_empty() { "New header".into() } else { name.clone() },
+                    "Sent with every request to this gateway.".into(),
+                    row![
+                        text_input("Header name", name).size(13).padding([7, 10]).width(180).style(settings::field_style(dark))
+                            .on_input(move |v| Message::Connection(Action::HeaderName(index, v))),
+                        text_input(hint, value).secure(true).size(13).padding([7, 10]).width(220).style(settings::field_style(dark))
+                            .on_input(move |v| Message::Connection(Action::HeaderValue(index, v))),
+                        button(text("Remove").size(12)).padding([5, 10]).style(ui::quiet_button)
+                            .on_press(Message::Connection(Action::HeaderRemove(index))),
+                    ].spacing(8).align_y(Alignment::Center).into(), dark)
+            }).collect();
+            header_rows.push(container(row![button(text("Add header").size(12)).padding([5, 10]).style(ui::quiet_button)
+                .on_press(Message::Connection(Action::HeaderAdd))]).padding([10, 16]).into());
+            body = body.push(Space::new().height(12))
+                .push(settings::section_title("Request headers", dark))
+                .push(settings::card(header_rows, dark))
+                .push(text("For a gateway behind an access proxy such as Cloudflare Access. Values are sealed with the profile key and never shown again.").size(12).color(p.muted));
             let url = state.draft_url.trim().to_owned();
             let status = app.library.as_ref().map(|l| gateway_oauth::status(l.root(), &url)).unwrap_or_default();
             let signed = status == Status::SignedIn;
@@ -1260,6 +1338,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
             continue;
         }
         let mut detail = format!("{} · {}", match entry.mode { Mode::Local => "Local", Mode::Remote => "Remote", Mode::Cloud => "Cloud", Mode::Ssh => "SSH" }, entry.target());
+        if !entry.headers.is_empty() { detail.push_str(&format!(" · {} header{}", entry.headers.len(), if entry.headers.len() == 1 { "" } else { "s" })); }
         if active_row.as_deref() == Some(id.as_str()) { detail.push_str(" · In use"); }
         detail.push_str(if connected { " · Connected" } else { " · Disconnected" });
         let dial = |label: &'static str, action: Action| button(text(label).size(12)).padding([5, 10]).on_press(Message::Connection(action));
