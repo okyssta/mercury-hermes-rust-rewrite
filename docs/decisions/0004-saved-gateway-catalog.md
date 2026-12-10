@@ -20,6 +20,8 @@ Save the gateways in a registry: a list of rows, each with a stable id, a unique
 
 Rows are keyed the way the Hermes Agent desktop keys them: one Local, Remote and Cloud rows by their normalized URL (scheme and authority lowercased, trailing slashes dropped, path preserved because a path is case-sensitive), SSH rows by `user@host:port` with the default port explicit and the username kept case-sensitive. A row is validated before it reaches the list, an edit that would land on another row is refused instead of replacing it, and a save merges rows another window added since this window loaded the file, under the same duplicate and label rules. A row removed here is not read back from the file the removal was written to; that record lasts for the write, because an id can be reused by a later add.
 
+A row may also carry request headers for an access proxy. The names are part of the row the person edits; the values are sealed with the profile key and never shown back. They are sent on the gateway's ticket request and its WebSocket handshake, and a route's cache key includes a digest of them, so two header sets for one origin never share a socket or a cached view.
+
 Sealed session tokens remain per URL under `connection-tokens/`. A save compares the text of the URL, not only its duplicate key, so retyping a row's path or the case of its host moves the token; retyping its server retires it, because a credential is bound to a host; and a token pasted for the new URL retires the one it replaced. Retirement happens only after the new selection has been written, so a failed save leaves the working token in place.
 
 ## Consequences
